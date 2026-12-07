@@ -16,8 +16,8 @@ Quick links below to jump to a specific branch-deploy example:
   - [Heroku](#heroku)
   - [Railway](#railway)
   - [SSH](#ssh)
-  - [Cloudflare Pages](#cloudflare-pages)
   - [Cloudflare Workers](#cloudflare-workers)
+  - [Cloudflare Pages](#cloudflare-pages)
   - [Multiple Jobs](#multiple-jobs)
   - [Multiple Jobs with GitHub Pages and Hugo](#multiple-jobs-with-github-pages-and-hugo)
   - [Multiple Jobs with GitHub Pages and Astro](#multiple-jobs-with-github-pages-and-astro)
@@ -687,6 +687,102 @@ jobs:
           script: <run-some-ssh-commands-here> # this could be whatever you want
 ```
 
+## Cloudflare Workers
+
+This example shows how you could use this Action with [Cloudflare Workers](https://developers.cloudflare.com/workers/) (including [static assets](https://developers.cloudflare.com/workers/static-assets/) and full-stack apps) using the [`cf` CLI](https://developers.cloudflare.com/cf/).
+
+- `.noop` builds the project and runs a dry-run validation without uploading or requiring Cloudflare credentials
+- `.deploy to development` deploys an isolated [Worker Preview](https://developers.cloudflare.com/cf/projects/#deploy-a-preview) named after the pull request branch
+- `.deploy` builds once and deploys the prebuilt output to production
+
+Before setting up this workflow, run `cf init .` locally (after `npm install --global cf` or via `npx cf init .`) to automatically detect your framework or built static assets, add `cf` as a dev dependency, and generate [`cloudflare.config.ts`](https://developers.cloudflare.com/cf/projects/cloudflare-config/). Test locally with `cf dev`, commit `cloudflare.config.ts` and your lockfile, and add `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` to your GitHub Actions environment secrets (see [Use `cf` in CI](https://developers.cloudflare.com/cf/ci/)).
+
+```yaml
+name: branch-deploy
+
+on:
+  issue_comment:
+    types: [created]
+
+# Permissions needed for reacting and adding comments for IssueOps commands
+permissions:
+  pull-requests: write
+  deployments: write
+  contents: write
+  checks: read
+  statuses: read
+
+jobs:
+  deploy:
+    environment: secrets # the locked down environment we pull secrets from
+    if: ${{ github.event.issue.pull_request }} # only run on pull request comments
+    runs-on: ubuntu-latest
+    env:
+      CF_SEND_TELEMETRY: 'false'
+
+    steps:
+      # The branch-deploy Action
+      - uses: github/branch-deploy@vX.X.X
+        id: branch-deploy
+
+        # If the branch-deploy Action was triggered, checkout our branch
+      - name: Checkout
+        if: ${{ steps.branch-deploy.outputs.continue == 'true' }}
+        uses: actions/checkout@v7.0.0
+        with:
+          ref: ${{ steps.branch-deploy.outputs.sha }}
+          persist-credentials: false
+
+        # Setup Node.js (cf requires Node.js 22.18+)
+      - name: Setup Node.js
+        if: ${{ steps.branch-deploy.outputs.continue == 'true' }}
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: 'npm'
+
+        # Install the npm dependencies (including cf as a devDependency)
+      - name: Install dependencies
+        if: ${{ steps.branch-deploy.outputs.continue == 'true' }}
+        run: npm ci
+
+        # Build once for '.noop' validation or production '.deploy'
+      - name: Build
+        if: ${{ steps.branch-deploy.outputs.continue == 'true' &&
+          (steps.branch-deploy.outputs.noop == 'true' ||
+          steps.branch-deploy.outputs.environment == 'production') }}
+        run: npx cf build
+
+        # If '.noop' was used, validate the prebuilt Worker without uploading
+      - name: Dry-run deploy
+        if: ${{ steps.branch-deploy.outputs.continue == 'true' &&
+          steps.branch-deploy.outputs.noop == 'true' }}
+        run: npx cf deploy --prebuilt --mode production --dry-run
+
+        # If '.deploy to development' was used, deploy a Worker Preview for the PR branch
+      - name: Deploy - Preview
+        if: ${{ steps.branch-deploy.outputs.continue == 'true' &&
+          steps.branch-deploy.outputs.noop != 'true' &&
+          steps.branch-deploy.outputs.environment == 'development' }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PREVIEW_NAME: ${{ steps.branch-deploy.outputs.ref }}
+        run: npx cf previews deploy --preview-name="$PREVIEW_NAME"
+
+        # If '.deploy' was used, deploy the prebuilt Worker to production
+      - name: Deploy - Production
+        if: ${{ steps.branch-deploy.outputs.continue == 'true' &&
+          steps.branch-deploy.outputs.noop != 'true' &&
+          steps.branch-deploy.outputs.environment == 'production' }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx cf deploy --prebuilt --mode production
+```
+
+> Note: Because `branch-deploy` checks out an immutable commit SHA (detached `HEAD`) on `issue_comment` events, passing `--preview-name="$PREVIEW_NAME"` ensures `cf previews deploy` names the preview after the pull request branch (`steps.branch-deploy.outputs.ref`) instead of the default branch. For static sites built outside `cf` (without server-side Worker code), you can also deploy a built output directory directly with `npx cf deploy ./dist` or `npx cf previews deploy ./dist --preview-name="$PREVIEW_NAME"`.
+
 ## Cloudflare Pages
 
 This example shows how you could use this Action with [Cloudflare Pages](https://pages.cloudflare.com/)
@@ -768,77 +864,6 @@ jobs:
           apiToken: ${{ secrets.CF_API_TOKEN }}
           accountId: ${{ secrets.CF_ACCOUNT_ID }}
           command: pages publish build/ --project-name=<your-cloudflare-project-name> --branch=main
-```
-
-## Cloudflare Workers
-
-This example shows how you could use this Action with [Cloudflare Workers](https://workers.cloudflare.com/)
-
-- `.deploy to development` deploys your branch to the development environment (if you have one with your Cloudflare workers)
-- `.deploy` deploys your branch to the production environment
-
-> A live example can be found [here](https://github.com/the-hideout/tarkov-api/blob/1677543951d5f2a848c2650eb3400178b8f9a55b/.github/workflows/branch-deploy.yml)
-
-```yaml
-name: branch-deploy
-
-on:
-  issue_comment:
-    types: [created]
-
-# Permissions needed for reacting and adding comments for IssueOps commands
-permissions:
-  pull-requests: write
-  deployments: write
-  contents: write
-  checks: read
-  statuses: read
-
-jobs:
-  deploy:
-    environment: secrets # the locked down environment we pull secrets from
-    if: ${{ github.event.issue.pull_request }} # only run on pull request comments
-    runs-on: ubuntu-latest
-
-    steps:
-      # The branch-deploy Action
-      - uses: github/branch-deploy@vX.X.X
-        id: branch-deploy
-
-        # If the branch-deploy Action was triggered, checkout our branch
-      - name: Checkout
-        if: ${{ steps.branch-deploy.outputs.continue == 'true' }}
-        uses: actions/checkout@v7.0.0
-        with:
-          ref: ${{ steps.branch-deploy.outputs.sha }}
-          persist-credentials: false
-
-        # Install the npm dependencies for your cloudflare workers project
-        # Most importantly, we need to install @cloudflare/wrangler
-      - name: Install dependencies
-        if: ${{ steps.branch-deploy.outputs.continue == 'true' }}
-        run: npm ci
-
-        # If '.deploy to development' was used, branch deploy to the development environment
-      - name: Publish - Development
-        if: ${{ steps.branch-deploy.outputs.environment == 'development' &&
-          steps.branch-deploy.outputs.noop != 'true' &&
-          steps.branch-deploy.outputs.continue == 'true' }}
-        uses: cloudflare/wrangler-action@4c10c1822abba527d820b29e6333e7f5dac2cabd # pin@2.0.0
-        with:
-          wranglerVersion: '2.17.0' # this can be any version of wrangler you want
-          apiToken: ${{ secrets.CF_API_TOKEN }}
-          environment: 'development' # here we use development
-
-        # If '.deploy' was used, branch deploy to the production environment
-      - name: Publish - Production
-        if: ${{ steps.branch-deploy.outputs.continue == 'true' &&
-          steps.branch-deploy.outputs.noop != 'true' &&
-          steps.branch-deploy.outputs.environment == 'production' }}
-        uses: cloudflare/wrangler-action@4c10c1822abba527d820b29e6333e7f5dac2cabd # pin@2.0.0
-        with:
-          wranglerVersion: '2.17.0' # this can be any version of wrangler you want
-          apiToken: ${{ secrets.CF_API_TOKEN }}
 ```
 
 ## Multiple Jobs
